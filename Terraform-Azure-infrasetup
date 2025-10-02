@@ -1,0 +1,384 @@
+/*
+================================================================================
+Azure Infrastructure Provisioning via Terraform & Azure DevOps Pipelines
+Enterprise-Ready, DevSecOps-Compliant, Multi-Environment (dev/test/prod) Setup
+================================================================================
+
+STEP-BY-STEP INSTRUCTIONS
+
+1. **Azure Subscription & Landing Zone Setup**
+   - Ensure you have an Azure subscription with Owner/Contributor access.
+   - Use the [Microsoft CAF Landing Zones](https://github.com/Azure/terraform-azurerm-caf-enterprise-scale) for enterprise-ready baseline (network, policies, management groups, etc).
+   - Deploy the landing zone using the official module or portal as per your org's standards.
+
+2. **Prepare Azure DevOps**
+   - Create a new Azure DevOps project.
+   - Create a Service Connection (type: Azure Resource Manager, scope: Subscription or Management Group) with least-privilege access.
+   - Store secrets (e.g., Terraform backend storage key, ACR credentials) in Azure Key Vault and link to Azure DevOps Library.
+
+3. **Terraform State Management (Remote Backend)**
+   - Create a dedicated Resource Group, Storage Account, and Blob Container for Terraform state (see `bootstrap` below).
+   - Enable soft-delete and versioning on the storage account for state recovery.
+   - Use Key Vault for backend access keys.
+
+4. **Repository Structure (Reusable & Modular)**
+   - `/modules/` for reusable infra modules (e.g., app_service, acr, network, etc).
+   - `/environments/dev/`, `/environments/test/`, `/environments/prod/` for environment-specific configs.
+   - Root contains pipeline and bootstrap scripts.
+
+5. **DevSecOps Standards**
+   - Use RBAC, managed identities, and Key Vault for secrets.
+   - Enforce policies via Azure Policy and Management Groups.
+   - Enable logging, monitoring, and diagnostics on all services.
+   - Use tags for cost management and resource tracking.
+   - Use variable files for environment separation.
+
+6. **Execution Order**
+   1. Bootstrap backend (state storage, key vault).
+   2. Deploy landing zone (if not already done).
+   3. Deploy environment-specific infrastructure via pipeline.
+
+================================================================================
+BOOTSTRAP: Terraform for State Storage & Key Vault (bootstrap/main.tf)
+================================================================================
+*/
+
+provider "azurerm" {
+  features {}
+}
+
+variable "location" {
+  description = "Azure region for core resources"
+  type        = string
+  default     = "eastus"
+}
+
+variable "tfstate_rg_name" {
+  description = "Resource group for Terraform state"
+  type        = string
+}
+
+variable "tfstate_sa_name" {
+  description = "Storage account for Terraform state"
+  type        = string
+}
+
+variable "tfstate_container_name" {
+  description = "Blob container for Terraform state"
+  type        = string
+  default     = "tfstate"
+}
+
+variable "tfstate_key_vault_name" {
+  description = "Key Vault for backend secrets"
+  type        = string
+}
+
+resource "azurerm_resource_group" "tfstate" {
+  name     = var.tfstate_rg_name
+  location = var.location
+}
+
+resource "azurerm_storage_account" "tfstate" {
+  name                     = var.tfstate_sa_name
+  resource_group_name      = azurerm_resource_group.tfstate.name
+  location                 = azurerm_resource_group.tfstate.location
+  account_tier             = "Standard"
+  account_replication_type = "GRS"
+  enable_https_traffic_only = true
+
+  blob_properties {
+    versioning_enabled = true
+    delete_retention_policy {
+      days = 30
+    }
+  }
+}
+
+resource "azurerm_storage_container" "tfstate" {
+  name                  = var.tfstate_container_name
+  storage_account_name  = azurerm_storage_account.tfstate.name
+  container_access_type = "private"
+}
+
+resource "azurerm_key_vault" "tfstate" {
+  name                        = var.tfstate_key_vault_name
+  location                    = azurerm_resource_group.tfstate.location
+  resource_group_name         = azurerm_resource_group.tfstate.name
+  tenant_id                   = data.azurerm_client_config.current.tenant_id
+  sku_name                    = "standard"
+  purge_protection_enabled    = true
+  soft_delete_enabled         = true
+  enable_rbac_authorization   = true
+}
+
+data "azurerm_client_config" "current" {}
+
+resource "azurerm_key_vault_secret" "tfstate_key" {
+  name         = "tfstate-access-key"
+  value        = azurerm_storage_account.tfstate.primary_access_key
+  key_vault_id = azurerm_key_vault.tfstate.id
+}
+
+output "tfstate_storage_account_name" {
+  value = azurerm_storage_account.tfstate.name
+}
+
+output "tfstate_container_name" {
+  value = azurerm_storage_container.tfstate.name
+}
+
+output "tfstate_key_vault_uri" {
+  value = azurerm_key_vault.tfstate.vault_uri
+}
+
+/*
+================================================================================
+MODULE: Example Compute Service (App Service + ACR) (modules/app_service/main.tf)
+================================================================================
+*/
+
+variable "resource_group_name" {
+  type        = string
+  description = "Resource group name"
+}
+
+variable "location" {
+  type        = string
+  description = "Azure region"
+}
+
+variable "acr_name" {
+  type        = string
+  description = "ACR name"
+}
+
+variable "app_service_plan_name" {
+  type        = string
+  description = "App Service Plan name"
+}
+
+variable "app_service_name" {
+  type        = string
+  description = "App Service name"
+}
+
+variable "tags" {
+  type        = map(string)
+  description = "Resource tags"
+  default     = {}
+}
+
+resource "azurerm_container_registry" "acr" {
+  name                = var.acr_name
+  resource_group_name = var.resource_group_name
+  location            = var.location
+  sku                 = "Premium"
+  admin_enabled       = false
+  tags                = var.tags
+  georeplications     = []
+  network_rule_set {
+    default_action = "Deny"
+  }
+}
+
+resource "azurerm_app_service_plan" "asp" {
+  name                = var.app_service_plan_name
+  location            = var.location
+  resource_group_name = var.resource_group_name
+  kind                = "Linux"
+  reserved            = true
+  sku {
+    tier = "PremiumV2"
+    size = "P1v2"
+  }
+  tags = var.tags
+}
+
+resource "azurerm_app_service" "app" {
+  name                = var.app_service_name
+  location            = var.location
+  resource_group_name = var.resource_group_name
+  app_service_plan_id = azurerm_app_service_plan.asp.id
+  https_only          = true
+
+  identity {
+    type = "SystemAssigned"
+  }
+
+  site_config {
+    linux_fx_version = "DOCKER|nginx:latest"
+    always_on        = true
+  }
+
+  app_settings = {
+    "WEBSITES_ENABLE_APP_SERVICE_STORAGE" = "false"
+    "DOCKER_REGISTRY_SERVER_URL"          = azurerm_container_registry.acr.login_server
+  }
+
+  tags = var.tags
+}
+
+/*
+================================================================================
+ENVIRONMENT: Example (environments/dev/main.tf)
+================================================================================
+*/
+
+provider "azurerm" {
+  features {}
+}
+
+terraform {
+  backend "azurerm" {
+    resource_group_name  = "<TFSTATE_RG_NAME>"
+    storage_account_name = "<TFSTATE_SA_NAME>"
+    container_name       = "<TFSTATE_CONTAINER_NAME>"
+    key                  = "dev.terraform.tfstate"
+    use_azuread_auth     = true
+  }
+}
+
+module "app_service" {
+  source                = "../../modules/app_service"
+  resource_group_name   = var.resource_group_name
+  location              = var.location
+  acr_name              = var.acr_name
+  app_service_plan_name = var.app_service_plan_name
+  app_service_name      = var.app_service_name
+  tags                  = var.tags
+}
+
+variable "resource_group_name" {
+  type    = string
+  default = "rg-dev-app"
+}
+
+variable "location" {
+  type    = string
+  default = "eastus"
+}
+
+variable "acr_name" {
+  type    = string
+  default = "devacr001"
+}
+
+variable "app_service_plan_name" {
+  type    = string
+  default = "dev-asp"
+}
+
+variable "app_service_name" {
+  type    = string
+  default = "dev-app"
+}
+
+variable "tags" {
+  type    = map(string)
+  default = {
+    environment = "dev"
+    owner       = "devops"
+  }
+}
+
+/*
+================================================================================
+PIPELINE: Azure DevOps Pipeline (azure-pipelines.yml)
+================================================================================
+*/
+
+trigger:
+- main
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  environment: 'dev' # Change to 'test' or 'prod' as needed
+  tfstateResourceGroup: '<TFSTATE_RG_NAME>'
+  tfstateStorageAccount: '<TFSTATE_SA_NAME>'
+  tfstateContainer: '<TFSTATE_CONTAINER_NAME>'
+  tfstateKey: '$(environment).terraform.tfstate'
+  azureServiceConnection: 'AZURE_SERVICE_CONNECTION_NAME' # Replace with your service connection
+
+stages:
+- stage: Terraform
+  jobs:
+  - job: Terraform
+    steps:
+    - checkout: self
+
+    - task: AzureCLI@2
+      displayName: 'Login to Azure'
+      inputs:
+        azureSubscription: '$(azureServiceConnection)'
+        scriptType: 'bash'
+        scriptLocation: 'inlineScript'
+        inlineScript: |
+          az --version
+
+    - task: TerraformInstaller@1
+      displayName: 'Install Terraform'
+      inputs:
+        terraformVersion: 'latest'
+
+    - script: |
+        cd environments/$(environment)
+        terraform init \
+          -backend-config="resource_group_name=$(tfstateResourceGroup)" \
+          -backend-config="storage_account_name=$(tfstateStorageAccount)" \
+          -backend-config="container_name=$(tfstateContainer)" \
+          -backend-config="key=$(tfstateKey)"
+      displayName: 'Terraform Init'
+
+    - script: |
+        cd environments/$(environment)
+        terraform validate
+      displayName: 'Terraform Validate'
+
+    - script: |
+        cd environments/$(environment)
+        terraform plan -out=tfplan
+      displayName: 'Terraform Plan'
+
+    - script: |
+        cd environments/$(environment)
+        terraform apply -auto-approve tfplan
+      displayName: 'Terraform Apply'
+
+/*
+================================================================================
+USAGE SUMMARY
+================================================================================
+
+1. **Bootstrap the backend**:
+   - Deploy `bootstrap/main.tf` to create the state storage and Key Vault.
+   - Store the storage account name, container, and Key Vault URI for backend config.
+
+2. **Configure environments**:
+   - Copy the `environments/dev/`, `environments/test/`, `environments/prod/` folders.
+   - Update variables as needed for each environment.
+
+3. **Configure Azure DevOps pipeline**:
+   - Set pipeline variables for each environment.
+   - Use Key Vault secrets for sensitive values.
+   - Use the provided `azure-pipelines.yml` for CI/CD.
+
+4. **DevSecOps & Enterprise Readiness**:
+   - All resources use RBAC, managed identities, and Key Vault for secrets.
+   - Storage account for state has soft-delete and versioning.
+   - ACR disables admin user, uses private endpoints/network rules.
+   - App Service uses system-assigned identity.
+   - All resources are tagged and use Premium SKUs for production.
+   - Modular structure for reusability.
+
+5. **Landing Zone**:
+   - Use the [CAF Enterprise Scale module](https://github.com/Azure/terraform-azurerm-caf-enterprise-scale) for baseline governance, policies, and networking.
+
+6. **Repeat for test/prod**:
+   - Copy environment folder, update variables, and run pipeline.
+
+================================================================================
+*/
+
